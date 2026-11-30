@@ -1,6 +1,6 @@
 {
 	"name": "pi-cost-ledger",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Local cost ledger for pi: spend, tokens, and cache efficiency across every session, project, and model",
 	"keywords": [
 		"pi-package",
