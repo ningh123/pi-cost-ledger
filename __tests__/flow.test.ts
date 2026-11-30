@@ -26,7 +26,13 @@ interface Harness {
 const PLAIN_THEME = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 
 function harness(
-	options: { mode?: "tui" | "rpc" | "print" | "json"; cwd?: string; hasUI?: boolean; sessionDir?: string } = {},
+	options: {
+		mode?: "tui" | "rpc" | "print" | "json";
+		cwd?: string;
+		hasUI?: boolean;
+		sessionDir?: string;
+		trusted?: boolean;
+	} = {},
 ): Harness {
 	const notices: Notice[] = [];
 	const captured: { lines?: string[] } = {};
@@ -51,6 +57,7 @@ function harness(
 		mode: options.mode,
 		hasUI: options.hasUI ?? true,
 		cwd: options.cwd,
+		isProjectTrusted: () => options.trusted ?? false,
 		sessionManager: options.sessionDir
 			? { getCwd: () => options.cwd ?? "/", getSessionDir: () => options.sessionDir as string }
 			: undefined,
@@ -146,6 +153,15 @@ describe("the /cost command", () => {
 		return path;
 	}
 
+	/** A child session as a pi-subflow run writes it, under `<storage>/projects/<key>/runs/<id>/sessions`. */
+	async function writeChildSession(storage: string, cost: number, when = new Date(), cwd = "/projects/atlas"): Promise<string> {
+		const directory = join(storage, "projects", "--projects-atlas--0123abcd", "runs", "wf-0123456789ab", "sessions");
+		await mkdir(directory, { recursive: true });
+		const path = join(directory, "explorer.jsonl");
+		await writeFile(path, sessionLog(cwd, cost, when), "utf8");
+		return path;
+	}
+
 	it("reports the default range and the fixed range overview", async () => {
 		await writeSession(1.2345);
 		const { notices, run } = harness();
@@ -210,7 +226,7 @@ describe("the /cost command", () => {
 	it("reports an empty history instead of an empty panel", async () => {
 		const { notices, run } = harness();
 		await run("");
-		assert.match(notices[0]?.message ?? "", /no pi sessions recorded under .*sessions yet/);
+		assert.match(notices[0]?.message ?? "", /no pi sessions recorded under .* yet/);
 	});
 
 	it("opens the interactive view in a TUI instead of a notification", async () => {
@@ -314,6 +330,90 @@ describe("the /cost command", () => {
 		const { notices, run } = harness({ cwd: "/projects/atlas", sessionDir: custom });
 		await run("today");
 		assert.match(notices[0]?.message ?? "", /\$1\.23/);
+	});
+
+	it("includes pi-subflow child sessions in every report", async () => {
+		await writeChildSession(join(agentDir, "subflow"), 1.2345);
+		const { notices, run } = harness({ cwd: "/projects/atlas" });
+
+		await run("today");
+		assert.equal(notices[0]?.type, "info");
+		assert.match(notices[0]?.message ?? "", /^Cost — today · \/projects\/atlas$/m);
+		assert.match(notices[0]?.message ?? "", /\$1\.23/);
+
+		await run("all");
+		assert.match(notices[1]?.message ?? "", /^Cost — all time · \/projects\/atlas$/m);
+		assert.match(notices[1]?.message ?? "", /\$1\.23/);
+
+		await run("text 7d all");
+		assert.match(notices[2]?.message ?? "", /^Cost — last 7 days · all projects$/m);
+		assert.match(notices[2]?.message ?? "", /\$1\.23/);
+	});
+
+	it("honors a subflow.storageDir in pi's settings", async () => {
+		const storage = join(agentDir, "elsewhere", "subflow");
+		await writeChildSession(storage, 1.2345);
+		await writeFile(join(agentDir, "settings.json"), JSON.stringify({ subflow: { storageDir: storage } }), "utf8");
+
+		const { notices, run } = harness({ cwd: "/projects/atlas" });
+		await run("today");
+		assert.equal(notices.length, 1);
+		assert.equal(notices[0]?.type, "info");
+		assert.match(notices[0]?.message ?? "", /\$1\.23/);
+		assert.match(notices[0]?.message ?? "", /\/projects\/atlas/);
+	});
+
+	it("honors a subflow.storageDir in a trusted project's settings", async () => {
+		const project = join(agentDir, "project");
+		const storage = join(agentDir, "project-runs");
+		await writeChildSession(storage, 1.2345, new Date(), project);
+		await mkdir(join(project, ".pi"), { recursive: true });
+		await writeFile(join(project, ".pi", "settings.json"), JSON.stringify({ subflow: { storageDir: storage } }), "utf8");
+
+		const { notices, run } = harness({ cwd: project, trusted: true });
+		await run("today");
+		assert.equal(notices.length, 1);
+		assert.equal(notices[0]?.type, "info");
+		assert.match(notices[0]?.message ?? "", /\$1\.23/);
+	});
+
+	it("ignores a subflow.storageDir in an untrusted project's settings", async () => {
+		const project = join(agentDir, "project");
+		const storage = join(agentDir, "project-runs");
+		await writeChildSession(storage, 1.2345, new Date(), project);
+		await mkdir(join(project, ".pi"), { recursive: true });
+		await writeFile(join(project, ".pi", "settings.json"), JSON.stringify({ subflow: { storageDir: storage } }), "utf8");
+
+		const { notices, run } = harness({ cwd: project, trusted: false });
+		await run("today");
+		assert.match(notices[0]?.message ?? "", /no pi sessions recorded/);
+	});
+
+	it("expands a tilde in subflow.storageDir", async () => {
+		const storage = await mkdtemp(join(homedir(), ".pi-cost-ledger-subflow-"));
+		try {
+			await writeChildSession(storage, 1.2345);
+			await writeFile(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ subflow: { storageDir: `~/${basename(storage)}` } }),
+				"utf8",
+			);
+			const { notices, run } = harness({ cwd: "/projects/atlas" });
+			await run("today");
+			assert.match(notices[0]?.message ?? "", /\$1\.23/);
+		} finally {
+			await rm(storage, { recursive: true, force: true });
+		}
+	});
+
+	it("does not warn when no pi-subflow storage root exists", async () => {
+		await writeSession(1.2345);
+		const { notices, run } = harness();
+		await run("today");
+		assert.deepEqual(
+			notices.map((notice) => notice.type),
+			["info"],
+		);
 	});
 
 	it("expands a tilde in PI_CODING_AGENT_DIR", async () => {

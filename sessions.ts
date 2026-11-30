@@ -2,22 +2,32 @@
  * Session discovery and the on-disk index.
  *
  * Pi writes one append-only JSONL log per session under
- * `<agent-dir>/sessions/<encoded-cwd>/`. The ledger keeps a small index of
- * per-file summaries and re-reads only files whose size or mtime changed, so a
- * `/cost` after months of history costs a few hundred stat calls, not a
- * re-parse of every log.
+ * `<agent-dir>/sessions/<encoded-cwd>/`. pi-subflow starts every subagent as
+ * such a pi process with `--session-dir <run-dir>/sessions`, so a run keeps
+ * its child sessions under
+ * `<subflow-root>/projects/<project>/runs/<run-id>/sessions/`; they are session
+ * logs like any other and are parsed the same way.
  *
- * The index is a cache, never a source of truth: a missing, corrupted, or
- * outdated file degrades to a full rescan, and a failed write only costs that
- * rescan on the next invocation.
+ * The ledger keeps a small index of per-file summaries and re-reads only files
+ * whose size or mtime changed, so a `/cost` after months of history costs a few
+ * hundred stat calls, not a re-parse of every log.
+ *
+ * The index is a cache of what the logs say, never a place to invent from: a
+ * missing, corrupted, or outdated file degrades to a full rescan. It is the only
+ * record left of a pi-subflow run that retention deleted, though: those totals
+ * stay in it (see `underSubflowRun`), so deleting the index also forgets
+ * subflow spend whose run is gone.
  */
 
 import type { Dirent } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { parseSession, type SessionSummary, type UsageRecord } from "./parse.ts";
 import { emptyTotal, mergeTotals, type UsageTotal } from "./usage.ts";
+
+/** The pi-subflow usage ledger at the root of its storage, which is not a session log. */
+const USAGE_LEDGER = "usage.jsonl";
 
 /**
  * Bumped whenever parsing or bucket semantics change, so an older index is
@@ -76,7 +86,7 @@ export function serializeIndex(index: LedgerIndex): string {
 	return JSON.stringify(index);
 }
 
-/** Every `.jsonl` file directly under a sessions root or one directory below it, sorted and deduplicated. */
+/** Every session file of the given roots, sorted and deduplicated. */
 export async function discover(root: string | readonly string[]): Promise<string[]> {
 	return (await discoverWithFailures(root)).paths;
 }
@@ -88,11 +98,13 @@ export async function discover(root: string | readonly string[]): Promise<string
  */
 export async function discoverWithFailures(root: string | readonly string[]): Promise<{ paths: string[]; failures: number }> {
 	const paths = new Set<string>();
-	let failures = 0;
+	// A directory that could not be read is counted once, however many passes
+	// of the layout reach it: the scan warns about sources, not about reads.
+	const failed = new Set<string>();
 	for (const base of typeof root === "string" ? [root] : root) {
-		failures += await discoverRoot(base, paths);
+		await discoverRoot(base, paths, failed);
 	}
-	return { paths: [...paths].sort(), failures };
+	return { paths: [...paths].sort(), failures: failed.size };
 }
 
 function isMissing(error: unknown): boolean {
@@ -100,36 +112,80 @@ function isMissing(error: unknown): boolean {
 	return code === "ENOENT" || code === "ENOTDIR";
 }
 
-async function discoverRoot(root: string, paths: Set<string>): Promise<number> {
-	let failures = 0;
+async function discoverRoot(root: string, paths: Set<string>, failed: Set<string>): Promise<void> {
 	let entries: Dirent[];
 	try {
 		entries = await readdir(root, { withFileTypes: true });
 	} catch (error) {
 		// A fresh install has no sessions directory yet; anything else means the
 		// caller should know that cached history could not be checked.
-		return isMissing(error) ? 0 : 1;
+		if (!isMissing(error)) failed.add(root);
+		return;
 	}
 	for (const entry of entries) {
 		if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-			// A custom --session-dir stores files directly in the directory.
-			paths.add(join(root, entry.name));
+			// A custom --session-dir stores files directly in the directory. A
+			// pi-subflow storage root keeps its `usage.jsonl` here too, a ledger
+			// rather than a session, which the run sessions already account for.
+			if (entry.name !== USAGE_LEDGER) paths.add(join(root, entry.name));
 			continue;
 		}
 		if (!entry.isDirectory()) continue;
-		const directory = join(root, entry.name);
-		let files: Dirent[];
-		try {
-			files = await readdir(directory, { withFileTypes: true });
-		} catch (error) {
-			if (!isMissing(error)) failures += 1;
-			continue; // removed between the two reads
-		}
-		for (const file of files) {
-			if (file.isFile() && file.name.endsWith(".jsonl")) paths.add(join(directory, file.name));
+		await addSessionFiles(join(root, entry.name), paths, failed);
+	}
+	// A pi-subflow storage root keeps its child sessions deeper, one sessions
+	// directory per run. Reading that layout here too means the default root and
+	// a `storageDir` are covered by naming their directory, like any other root.
+	await discoverSubflowRoot(root, paths, failed);
+}
+
+/**
+ * The session files of a pi-subflow storage root: every run keeps one child
+ * session per agent under `projects/<project>/runs/<run-id>/sessions`.
+ *
+ * Those files are plain pi session logs, so they are parsed and priced exactly
+ * like the host sessions. The storage root's `usage.jsonl` is deliberately not
+ * read: the same usage records are already in the child logs, and a row read
+ * alongside its session would count an ask twice. A replayed or cached ask is
+ * billed false and starts no child, so it leaves no session file and adds
+ * nothing here, which is what keeps the ledger from billing it twice.
+ *
+ * A directory that is not there means pi-subflow is not installed, retention
+ * deleted the run, or the child never started: all normal, all silent. A
+ * directory that exists but cannot be read is a failure, counted the way one of
+ * a sessions root is.
+ */
+async function discoverSubflowRoot(root: string, paths: Set<string>, failed: Set<string>): Promise<void> {
+	for (const project of await subdirectories(join(root, "projects"), failed)) {
+		for (const run of await subdirectories(join(project, "runs"), failed)) {
+			await addSessionFiles(join(run, "sessions"), paths, failed);
 		}
 	}
-	return failures;
+}
+
+/** The directories directly under `path`; a missing one is none, and a failed read is named in `failed`. */
+async function subdirectories(path: string, failed: Set<string>): Promise<string[]> {
+	try {
+		const entries = await readdir(path, { withFileTypes: true });
+		return entries.filter((entry) => entry.isDirectory()).map((entry) => join(path, entry.name));
+	} catch (error) {
+		if (!isMissing(error)) failed.add(path);
+		return [];
+	}
+}
+
+/** Add the `.jsonl` files directly under a sessions directory; a missing directory is none. */
+async function addSessionFiles(directory: string, paths: Set<string>, failed: Set<string>): Promise<void> {
+	let files: Dirent[];
+	try {
+		files = await readdir(directory, { withFileTypes: true });
+	} catch (error) {
+		if (!isMissing(error)) failed.add(directory);
+		return;
+	}
+	for (const file of files) {
+		if (file.isFile() && file.name.endsWith(".jsonl")) paths.add(join(directory, file.name));
+	}
 }
 
 export interface ScanResult {
@@ -157,9 +213,34 @@ function underAnyRoot(path: string, roots: readonly string[]): boolean {
 }
 
 /**
+ * Whether `path` is one of pi-subflow's run sessions under one of `roots`:
+ * `projects/<project>/runs/<run-id>/sessions/<file>.jsonl`. Such a file can
+ * disappear because pi-subflow's retention deletes a finished run, which is not
+ * a reason for an all-time report to shrink.
+ */
+function underSubflowRun(path: string, roots: readonly string[]): boolean {
+	return roots.some((root) => {
+		const rel = relative(root, path);
+		if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return false;
+		const parts = rel.split(sep);
+		return (
+			parts.length === 6 &&
+			parts[0] === "projects" &&
+			parts[2] === "runs" &&
+			parts[4] === "sessions" &&
+			parts[5].endsWith(".jsonl")
+		);
+	});
+}
+
+/**
  * Bring the index up to date with disk. `force` re-reads every file, which is
  * the escape hatch for a file whose content changed without its size or mtime
  * changing — rare, and cheaper to support than to explain away.
+ *
+ * A file that is gone is dropped, except a pi-subflow run session: pi-subflow's
+ * retention deletes finished runs, and the ledger keeps the totals it already
+ * recorded for them.
  */
 export async function scanSessions(
 	root: string | readonly string[],
@@ -191,12 +272,17 @@ export async function scanSessions(
 		try {
 			stats = await stat(path);
 		} catch (error) {
-			if (cached !== undefined && !isMissing(error)) {
+			if (isMissing(error)) {
+				// A run session the retention deleted keeps its indexed totals, so
+				// history the ledger did not delete does not disappear from `30d` or
+				// `all`. A host session that is gone is still pruned.
+				if (cached !== undefined && underSubflowRun(path, roots)) index.files[path] = cached;
+			} else if (cached !== undefined) {
 				// Keep the last known summary across a transient stat failure; a
-				// genuinely deleted file fails with ENOENT and is pruned below.
+				// genuinely deleted file fails with ENOENT and is handled above.
 				index.files[path] = cached;
 				unreadable += 1;
-			} else if (!isMissing(error)) {
+			} else {
 				unreadable += 1;
 			}
 			continue;
@@ -213,12 +299,14 @@ export async function scanSessions(
 		try {
 			text = await readFile(path, "utf8");
 		} catch (error) {
-			if (cached !== undefined && !isMissing(error)) {
+			if (isMissing(error)) {
+				if (cached !== undefined && underSubflowRun(path, roots)) index.files[path] = cached;
+			} else if (cached !== undefined) {
 				// The file exists but cannot be read right now. Keeping the cached
 				// totals is closer to the truth than dropping the session.
 				index.files[path] = cached;
 				unreadable += 1;
-			} else if (!isMissing(error)) {
+			} else {
 				unreadable += 1;
 			}
 			continue; // a file deleted between stat and read is simply gone

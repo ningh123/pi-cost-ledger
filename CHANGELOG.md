@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format foll
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Reports include pi-subflow child sessions: the run sessions under
+  `<agent-dir>/subflow/projects/<project>/runs/<run-id>/sessions`, and under a
+  `subflow.storageDir` from pi's global settings or a trusted project's
+  `.pi/settings.json`. Child logs are read like host sessions, a fork-context
+  child's copy of the host conversation is deduplicated, and a replayed or
+  cached ask, which starts no child, adds nothing. A run that pi-subflow
+  retention deletes keeps its indexed totals, so `30d` and `all` do not shrink
+  with the cleanup.
+
 ## [0.1.0] - 2026-11-05
 
 ### Added

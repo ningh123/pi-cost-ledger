@@ -20,8 +20,9 @@ models
 `/session` tells you what one conversation used. `/cost` answers the bigger
 questions: what today in this repo has cost so far, which model and project the
 month went to, and whether your prompt cache is doing its job. It reads the
-session logs under `~/.pi/agent/sessions`, keeps a small index next to them, and
-never talks to the network.
+session logs under `~/.pi/agent/sessions` and the child sessions pi-subflow
+keeps under `~/.pi/agent/subflow`, keeps a small index next to them, and never
+talks to the network.
 
 The sample above is the plain-text form (`/cost today`); bare `/cost` opens the
 interactive table described below. The figures are illustrative.
@@ -200,6 +201,31 @@ Pi keeps one append-only JSONL log per session under
 The ledger reads from both the default root and the active configured directory,
 including flat directories that store `.jsonl` files directly.
 
+pi-subflow runs every subagent as its own pi process with
+`--session-dir <run-dir>/sessions`, so a run keeps its child sessions under
+`<agent-dir>/subflow/projects/<project>/runs/<run-id>/sessions` — or under the
+`subflow.storageDir` of pi's settings: the global `<agent-dir>/settings.json`,
+and a trusted project's `.pi/settings.json`, which overrides it. The ledger
+reads both files and scans every storage directory they name, so runs from
+either remain in the history. It reads those child logs exactly like host
+sessions, from the same pi usage records and with the same pricing. It does not
+read the single `usage.jsonl` at the root of the subflow storage: the child log
+already holds those records, and reading both would count an ask twice. A
+replayed or cached ask starts no child and leaves no session file, so it adds
+nothing. A fork-context child copies the host conversation and links it with
+`parentSession`, so that copied history is deduplicated like any other fork. A
+child that works in a git worktree records that worktree as its working
+directory, so its own spend appears under that directory's project, as any
+session's does. A storage directory that does not exist is skipped silently; one
+that exists but cannot be read is counted in the warning the report already
+gives for unreadable sources.
+
+pi-subflow deletes finished runs after its `retentionDays` (14 by default), and
+their child sessions with them. The ledger keeps the totals it already recorded
+for those runs in its index, so `30d` and `all` do not shrink when that cleanup
+runs. Those totals have no log left to be re-read from, so deleting the index
+forgets subflow spend whose run is gone.
+
 Usage appears in four shapes in those logs: assistant messages, tool results
 from nested model calls, standalone `usage` entries (cache warming), and the
 summaries written for `/compact` and `/tree` branch switches. All four count, so
@@ -223,13 +249,15 @@ through different paths are grouped by the session header id. If an intermediate
 fork is deleted while a later fork and the original remain, that later copy can
 no longer be linked and may be counted again.
 
-The index is a cache. Delete it, or run `/cost refresh`, and it is rebuilt from
-the logs. A failed index write is not an error: the next `/cost` simply
-re-reads. A session that cannot be read right now (permission error, unavailable
-mount) keeps its last indexed totals and the report warns; only a file that is
-actually gone is pruned. The index stores one small usage record per call so
-forks can be deduplicated; at roughly 100k calls it is about 15 MB. Deleting it
-is always safe.
+The index is a cache. Delete it, or run `/cost refresh`, and host history is
+rebuilt from the logs. A failed index write is not an error: the next `/cost`
+simply re-reads. A session that cannot be read right now (permission error,
+unavailable mount) keeps its last indexed totals and the report warns; a host
+file that is actually gone is pruned. A pi-subflow run session that is gone is
+kept instead, since pi-subflow's own retention deletes finished runs; the index
+is then the only record of that spend, so deleting the index forgets it. The
+index stores one small usage record per call so forks can be deduplicated; at
+roughly 100k calls it is about 15 MB.
 
 Nothing runs in the background. The extension registers one command and touches
 disk only when you ask, so an idle pi process pays nothing for having it
@@ -272,10 +300,10 @@ installed.
 
 ## Privacy and safety
 
-Everything is computed locally. The extension reads only local session logs and
-writes only its settings and usage index; it never talks to the network and
-never reads credentials. Session-derived labels are stripped of terminal escape
-and control characters before they are rendered.
+Everything is computed locally. The extension reads only local session logs,
+pi's settings, and its own files; it never talks to the network and never reads
+credentials. Session-derived labels are stripped of terminal escape and control
+characters before they are rendered.
 
 ## Troubleshooting
 
@@ -292,9 +320,11 @@ coding-plan subscription, credits, or discounts bill differently. History is not
 re-priced when prices change.
 
 **A session disappeared from the report.**
-Sessions deleted from disk are pruned from the index. A session that exists but
-cannot be read right now keeps its last indexed totals and produces a warning
-instead of vanishing.
+A host session deleted from disk is pruned from the index. A pi-subflow run that
+retention deletes keeps its last indexed totals instead, so it does not vanish,
+but deleting the index forgets it. A session that exists but cannot be read
+right now keeps its last indexed totals and produces a warning instead of
+vanishing.
 
 **I forked a session and the spend looks wrong.**
 Copied history is counted once across the original and its forks. If an
@@ -302,13 +332,20 @@ intermediate fork is deleted while a later fork and the original remain, that
 later copy can no longer be linked and may be counted again.
 
 **Can I delete the index?**
-Yes. The index file (by default `~/.pi/agent/cost-ledger.json`) is only a cache;
-delete it or run `/cost refresh`, and it is rebuilt from the logs. At roughly
-100k calls it is about 15 MB.
+Yes: it is a cache and is rebuilt from the logs. The exception is a pi-subflow
+run that retention already deleted, whose totals exist only in the index; a
+rebuild (or a time-zone change, which recomputes every day bucket) forgets that
+part of the history. The index file is `~/.pi/agent/cost-ledger.json` by
+default. At roughly 100k calls it is about 15 MB.
 
 **Do subagents count?**
-Yes. Subagent children run as their own pi sessions, so their spend lands in the
-same ledger automatically.
+Yes. A pi-subflow subagent runs as its own pi session under the run directory,
+and those child sessions are part of the ledger. Their cost, tokens, and cache
+rates appear in the same totals as host sessions, including a subagent's copied
+host conversation, which is counted once. A replayed or cached ask starts no
+child, so there is nothing extra to count. pi-subflow retention deletes runs
+after two weeks by default; their totals stay in the index, so they keep
+counting in `30d` and `all` until the index itself is deleted.
 
 **Why did I get text instead of the interactive view?**
 Print, JSON, and RPC modes have no keyboard or viewport, so they get the plain

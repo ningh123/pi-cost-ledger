@@ -4,8 +4,9 @@
  * `/cost` answers what the session view cannot: what this month cost, which
  * models and projects the money went to, how fast it is going, and how much of
  * the prompt was served from cache. Everything is derived from the session logs
- * pi already keeps under `<agent-dir>/sessions` — no network, no new data
- * collection, nothing that has not already been written to disk.
+ * pi already keeps under `<agent-dir>/sessions` and from the child sessions
+ * pi-subflow keeps under its storage root — no network, no new data collection,
+ * nothing that has not already been written to disk.
  *
  * The extension is deliberately passive: it registers one command and touches
  * disk only when that command runs. There is no footer, no timer, no work on
@@ -35,6 +36,9 @@ import { dedupeSummaries, type LedgerIndex, parseIndex, scanSessions, writeIndex
 import { type LedgerSettings, parseSettings, serializeSettings } from "./settings.ts";
 
 const HINT = "/cost (interactive) · /cost today|7d|30d|all (text) · /cost help";
+
+/** The directory under a workspace where pi keeps its project settings. */
+const PROJECT_SETTINGS_DIRECTORY = ".pi";
 
 const HELP = [
 	"Cost ledger — spend recorded by pi across every local session",
@@ -249,7 +253,7 @@ async function present(ctx: ExtensionContext, range: RangeKey, scope: Scope, opt
 	}
 
 	const summaries = await loadSummaries(ctx, options);
-	if (!reportable(ctx, summaries)) return;
+	if (!(await reportable(ctx, summaries))) return;
 
 	await ctx.ui.custom<void>(
 		(tui, theme, keybindings, done) =>
@@ -278,7 +282,7 @@ async function present(ctx: ExtensionContext, range: RangeKey, scope: Scope, opt
  */
 async function showPanel(ctx: ExtensionContext, range: RangeKey, scope: Scope, options: { force?: boolean } = {}): Promise<void> {
 	const summaries = await loadSummaries(ctx, options);
-	if (!reportable(ctx, summaries)) return;
+	if (!(await reportable(ctx, summaries))) return;
 
 	const project = scope === "project" ? projectCwd(ctx) : undefined;
 	const scoped = scopeToProject(summaries, project);
@@ -306,9 +310,9 @@ async function showPanel(ctx: ExtensionContext, range: RangeKey, scope: Scope, o
 }
 
 /** True when there is history to report; otherwise pi has no sessions for this agent directory yet. */
-function reportable(ctx: ExtensionContext, summaries: readonly SessionSummary[]): boolean {
+async function reportable(ctx: ExtensionContext, summaries: readonly SessionSummary[]): Promise<boolean> {
 	if (summaries.length > 0) return true;
-	emit(ctx, `no pi sessions recorded under ${sessionRoots(ctx).join(", ")} yet`, "info");
+	emit(ctx, `no pi sessions recorded under ${(await sessionRoots(ctx)).join(", ")} yet`, "info");
 	return false;
 }
 
@@ -316,7 +320,7 @@ function reportable(ctx: ExtensionContext, summaries: readonly SessionSummary[])
 async function loadSummaries(ctx: ExtensionContext, options: { force?: boolean } = {}): Promise<SessionSummary[]> {
 	const indexPath = join(getAgentDir(), "cost-ledger.json");
 	const previous: LedgerIndex | undefined = parseIndex(await readText(indexPath));
-	const scan = await scanSessions(sessionRoots(ctx), previous, options);
+	const scan = await scanSessions(await sessionRoots(ctx), previous, options);
 	const timeZoneChanged = previous !== undefined && previous.timeZone !== scan.index.timeZone;
 	if (scan.parsed > 0 || scan.removed > 0 || timeZoneChanged) {
 		await writeIndex(indexPath, scan.index).catch(() => {
@@ -339,8 +343,12 @@ function projectCwd(ctx: ExtensionContext): string {
 	return ctx.sessionManager?.getCwd?.() ?? ctx.cwd;
 }
 
-/** Every place pi may keep session logs: the default root plus the current configured directory. */
-function sessionRoots(ctx: ExtensionContext): string[] {
+/**
+ * Every place pi may keep session logs: the default sessions root, the active
+ * configured directory, and pi-subflow's storage root, which holds one
+ * sessions directory per run.
+ */
+async function sessionRoots(ctx: ExtensionContext): Promise<string[]> {
 	const roots = new Set<string>([join(getAgentDir(), "sessions")]);
 	const current = ctx.sessionManager?.getSessionDir?.();
 	if (typeof current === "string" && current !== "") {
@@ -349,7 +357,49 @@ function sessionRoots(ctx: ExtensionContext): string[] {
 		const configured = process.env.PI_CODING_AGENT_SESSION_DIR;
 		if (configured) roots.add(expandHome(configured));
 	}
+	for (const path of await subflowRoots(ctx)) roots.add(path);
 	return [...roots];
+}
+
+/**
+ * The roots pi-subflow keeps its runs under: `<agentDir>/subflow`, and every
+ * `subflow.storageDir` named in pi's settings — the global
+ * `<agentDir>/settings.json` and, when the project is trusted, the
+ * `<cwd>/.pi/settings.json` that overrides it for the engine. Scanning both
+ * keeps runs that a setting moved out of the history. A leading `~` is expanded
+ * as a shell reads it.
+ *
+ * A setting that cannot be read is not guessed around; the default root stands
+ * on its own. A storage directory that does not exist is normal and silent,
+ * while the scan counts one that exists but cannot be read.
+ */
+async function subflowRoots(ctx: ExtensionContext): Promise<string[]> {
+	const roots = new Set<string>([join(getAgentDir(), "subflow")]);
+	const configured = [storageDirOf(await readText(join(getAgentDir(), "settings.json")))];
+	const cwd = projectCwd(ctx);
+	const trusted = typeof ctx.isProjectTrusted === "function" && ctx.isProjectTrusted();
+	if (trusted && cwd !== undefined && cwd !== "") {
+		configured.push(storageDirOf(await readText(join(cwd, PROJECT_SETTINGS_DIRECTORY, "settings.json"))));
+	}
+	for (const storageDir of configured) {
+		if (storageDir !== undefined && storageDir !== "") roots.add(expandHome(storageDir));
+	}
+	return [...roots];
+}
+
+/** The `subflow.storageDir` of pi's settings text; `""` when it names the default root, and `undefined` when it names nothing usable. */
+function storageDirOf(text: string | undefined): string | undefined {
+	if (text === undefined) return undefined;
+	try {
+		const settings: unknown = JSON.parse(text);
+		if (typeof settings !== "object" || settings === null) return undefined;
+		const subflow = (settings as { subflow?: unknown }).subflow;
+		if (typeof subflow !== "object" || subflow === null) return undefined;
+		const storageDir = (subflow as { storageDir?: unknown }).storageDir;
+		return typeof storageDir === "string" ? storageDir : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function expandHome(path: string): string {

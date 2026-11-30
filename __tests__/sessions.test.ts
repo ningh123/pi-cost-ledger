@@ -26,11 +26,12 @@ function usageLog(
 	entries: readonly { id: string; cost: number }[],
 	parentSession?: string,
 	createdAt = STAMP,
+	sessionId = `session-${cwd.replace(/\W/g, "-")}`,
 ): string {
 	const header = {
 		type: "session",
 		version: 3,
-		id: `session-${cwd.replace(/\W/g, "-")}`,
+		id: sessionId,
 		timestamp: createdAt,
 		cwd,
 		...(parentSession === undefined ? {} : { parentSession }),
@@ -80,6 +81,24 @@ async function sessionFile(root: string, project: string, file: string, cost = 1
 	const path = join(root, project, `${file}.jsonl`);
 	await mkdir(join(root, project), { recursive: true });
 	await writeFile(path, sessionText(`/projects/${project}`, cost), "utf8");
+	return path;
+}
+
+/** Write a log at `path`, creating its directory. */
+async function writeLog(path: string, text: string): Promise<void> {
+	await mkdir(dirname(path), { recursive: true });
+	await writeFile(path, text, "utf8");
+}
+
+/** The directory of one run under a pi-subflow storage root. */
+function runDirectory(storage: string, runId = "wf-0123456789ab"): string {
+	return join(storage, "projects", "--projects-atlas--0123abcd", "runs", runId);
+}
+
+/** A child session as a run writes it: one file per agent under `<runDir>/sessions`. */
+async function childSession(runDir: string, agent: string, cost: number): Promise<string> {
+	const path = join(runDir, "sessions", `${agent}.jsonl`);
+	await writeLog(path, usageLog("/projects/atlas", [{ id: "child", cost }], undefined, STAMP, agent));
 	return path;
 }
 
@@ -322,11 +341,6 @@ describe("index persistence", () => {
 });
 
 describe("fork deduplication", () => {
-	async function writeLog(path: string, text: string): Promise<void> {
-		await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, text, "utf8");
-	}
-
 	async function reportFor(root: string) {
 		const scan = await scanSessions(join(root, "sessions"), undefined);
 		return aggregate(dedupeSummaries(scan.index.files), rangeWindow("all", REPORT_NOW), REPORT_NOW);
@@ -501,6 +515,166 @@ describe("fork deduplication", () => {
 			assert.equal(report.totals.cost, 2);
 			assert.equal(report.totals.calls, 2);
 			assert.equal(report.byProject.length, 2);
+		});
+	});
+});
+
+describe("pi-subflow child sessions", () => {
+	async function reportFor(storage: string) {
+		const scan = await scanSessions(storage, undefined);
+		return aggregate(dedupeSummaries(scan.index.files), rangeWindow("all", REPORT_NOW), REPORT_NOW);
+	}
+
+	it("discovers the sessions of a run under a storage root", async () => {
+		await withRoot(async (root) => {
+			const storage = join(root, "subflow");
+			const file = await childSession(runDirectory(storage), "explorer", 2.5);
+
+			assert.deepEqual(await discover(storage), [file]);
+			const scan = await scanSessions(storage, undefined);
+			assert.equal(scan.parsed, 1);
+			assert.equal(scan.unreadable, 0);
+
+			const report = await reportFor(storage);
+			assert.equal(report.totals.cost, 2.5);
+			assert.deepEqual(
+				report.byProject.map((row) => row.project),
+				["/projects/atlas"],
+			);
+		});
+	});
+
+	it("reads every project and every run under a storage root", async () => {
+		await withRoot(async (root) => {
+			const storage = join(root, "subflow");
+			await childSession(runDirectory(storage, "wf-0123456789ab"), "explorer", 1);
+			await childSession(runDirectory(storage, "wf-ba9876543210"), "planner", 2);
+			await childSession(join(storage, "projects", "--projects-beacon--4567cdef", "runs", "wf-0123456789ab"), "writer", 0.5);
+
+			const report = await reportFor(storage);
+			assert.equal(report.totals.cost, 3.5);
+			assert.equal(report.totals.calls, 3);
+		});
+	});
+
+	it("says nothing about a storage root that does not exist", async () => {
+		await withRoot(async (root) => {
+			const storage = join(root, "missing-subflow");
+			assert.deepEqual(await discover(storage), []);
+
+			const scan = await scanSessions(storage, undefined);
+			assert.equal(scan.unreadable, 0);
+			assert.equal(Object.keys(scan.index.files).length, 0);
+		});
+	});
+
+	it("counts a storage directory it cannot read", {
+		skip: process.platform === "win32" || process.getuid?.() === 0,
+	}, async () => {
+		await withRoot(async (root) => {
+			const storage = join(root, "subflow");
+			await childSession(runDirectory(storage), "explorer", 1);
+			await chmod(join(storage, "projects"), 0o000);
+			try {
+				const scan = await scanSessions(storage, undefined);
+				assert.equal(scan.unreadable, 1);
+			} finally {
+				await chmod(join(storage, "projects"), 0o755);
+			}
+		});
+	});
+
+	it("keeps a run's totals after pi-subflow retention deletes the run", async () => {
+		await withRoot(async (root) => {
+			const storage = join(root, "subflow");
+			const file = await childSession(runDirectory(storage), "explorer", 4);
+			const initial = await scanSessions(storage, undefined);
+			assert.equal(Object.keys(initial.index.files).length, 1);
+
+			// Retention deletes the whole run directory, its sessions included.
+			await rm(runDirectory(storage), { recursive: true, force: true });
+			const after = await scanSessions(storage, initial.index);
+			assert.equal(after.removed, 0);
+			assert.equal(Object.hasOwn(after.index.files, file), true);
+			const report = aggregate(dedupeSummaries(after.index.files), rangeWindow("all", REPORT_NOW), REPORT_NOW);
+			assert.equal(report.totals.cost, 4);
+
+			// A forced refresh, as `/cost refresh` does, keeps the recorded totals.
+			const forced = await scanSessions(storage, after.index, { force: true });
+			assert.equal(Object.hasOwn(forced.index.files, file), true);
+		});
+	});
+
+	it("counts a fork-context child's copy of the host conversation once", async () => {
+		await withRoot(async (root) => {
+			const host = join(root, "sessions", "--projects-atlas--", "host.jsonl");
+			await writeLog(host, usageLog("/projects/atlas", [{ id: "m1", cost: 1.25 }], undefined, STAMP, "host"));
+			const fork = join(runDirectory(join(root, "subflow")), "sessions", "explorer.fork.jsonl");
+			await writeLog(
+				fork,
+				usageLog(
+					"/projects/atlas",
+					[
+						{ id: "m1", cost: 1.25 },
+						{ id: "child", cost: 0.5 },
+					],
+					host,
+					STAMP,
+					"explorer.fork",
+				),
+			);
+
+			const scan = await scanSessions([join(root, "sessions"), join(root, "subflow")], undefined);
+			const report = aggregate(dedupeSummaries(scan.index.files), rangeWindow("all", REPORT_NOW), REPORT_NOW);
+			assert.equal(report.totals.cost, 1.75);
+			assert.equal(report.totals.calls, 2);
+			assert.deepEqual(
+				report.byProject.map((row) => [row.project, row.total.cost]),
+				[["/projects/atlas", 1.75]],
+			);
+		});
+	});
+
+	it("takes a replayed ask from the child session, not from the storage ledger", async () => {
+		await withRoot(async (root) => {
+			const storage = join(root, "subflow");
+			await childSession(runDirectory(storage), "explorer", 1.5);
+			const billed = {
+				version: 1,
+				at: Date.parse(STAMP),
+				sessionId: "host",
+				runId: "wf-0123456789ab",
+				askId: "ask-1",
+				agent: "Explorer",
+				agentKey: "explorer",
+				phase: "work",
+				usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0, cost: 1.5, turns: 1 },
+				state: "succeeded",
+				billed: true,
+				sessionFile: "sessions/explorer.jsonl",
+				cwd: "/projects/atlas",
+			};
+			const replayed = {
+				...billed,
+				state: "replayed",
+				billed: false,
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+			};
+			// pi-subflow keeps one ledger at the root of its storage. Its billed
+			// row and the replayed row for the same ask would double the child
+			// session's spend if the ledger were read alongside it; a cached ask
+			// that started no child has no session at all.
+			const cached = { ...replayed, runId: "wf-ba9876543210", askId: "ask-2", state: "cached" };
+			await writeFile(
+				join(storage, "usage.jsonl"),
+				`${[billed, replayed, cached].map((row) => JSON.stringify(row)).join("\n")}\n`,
+				"utf8",
+			);
+
+			assert.deepEqual(await discover(storage), [join(runDirectory(storage), "sessions", "explorer.jsonl")]);
+			const report = await reportFor(storage);
+			assert.equal(report.totals.cost, 1.5);
+			assert.equal(report.totals.calls, 1);
 		});
 	});
 });
